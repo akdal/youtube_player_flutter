@@ -21,6 +21,88 @@ import 'youtube_player_event_handler.dart';
 /// The Web Resource Error.
 typedef YoutubeWebResourceError = WebResourceError;
 
+/// A user-facing navigation action exposed by the embedded YouTube player.
+enum YoutubeNavigationAction {
+  /// A related video shown while playback is paused.
+  relatedVideo,
+
+  /// A video information link, including plain `/watch` links.
+  videoInfo,
+
+  /// The title link rendered by the embedded player.
+  title,
+
+  /// The YouTube logo rendered by the embedded player.
+  logo,
+
+  /// A social/share link rendered by the embedded player.
+  social,
+
+  /// The Watch Later action rendered by the embedded player.
+  watchLater,
+}
+
+/// A user-facing navigation request emitted by the embedded YouTube player.
+@immutable
+class YoutubeNavigationRequest {
+  /// Creates a navigation request.
+  const YoutubeNavigationRequest({required this.url, required this.action});
+
+  /// Parses a URL that the package already recognizes as a user-facing action.
+  ///
+  /// Internal player/bootstrap requests and unknown URLs return `null`.
+  static YoutubeNavigationRequest? tryParse(Uri? uri) {
+    if (uri == null) return null;
+
+    final queryParams = uri.queryParameters;
+    final host = uri.host;
+    final path = uri.path;
+
+    String? featureName;
+    if (host.contains('facebook') ||
+        host.contains('twitter') ||
+        host == 'youtu') {
+      featureName = 'social';
+    } else if (queryParams.containsKey('feature')) {
+      featureName = queryParams['feature'];
+    } else if (path == '/watch') {
+      featureName = 'emb_info';
+    }
+
+    final action = switch (featureName) {
+      'emb_rel_pause' || 'emb_rel_end' => YoutubeNavigationAction.relatedVideo,
+      'emb_info' => YoutubeNavigationAction.videoInfo,
+      'emb_title' => YoutubeNavigationAction.title,
+      'emb_logo' => YoutubeNavigationAction.logo,
+      'social' => YoutubeNavigationAction.social,
+      'wl_button' => YoutubeNavigationAction.watchLater,
+      _ => null,
+    };
+
+    return action == null
+        ? null
+        : YoutubeNavigationRequest(url: uri, action: action);
+  }
+
+  /// The requested URL.
+  final Uri url;
+
+  /// The kind of player action that produced this request.
+  final YoutubeNavigationAction action;
+
+  /// The target YouTube video id, when the URL identifies one.
+  String? get videoId =>
+      url.queryParameters['v'] ??
+      YoutubePlayerController.convertUrlToId(url.toString());
+}
+
+/// Handles a user-facing navigation request from the embedded player.
+///
+/// Return `true` when the request has been handled. Returning `false` keeps the
+/// package's default navigation behavior.
+typedef YoutubeNavigationHandler =
+    FutureOr<bool> Function(YoutubeNavigationRequest request);
+
 Future<String> _buildPlayerHTML(Map<String, String> data) async {
   final playerHtml = await rootBundle.loadString(
     'packages/youtube_player_iframe/assets/player.html',
@@ -41,6 +123,7 @@ class YoutubePlayerController implements YoutubePlayerIFrameAPI {
   YoutubePlayerController({
     this.params = const YoutubePlayerParams(),
     ValueChanged<YoutubeWebResourceError>? onWebResourceError,
+    this.onNavigationRequest,
     this.key,
     this.credentialless = false,
   }) {
@@ -86,9 +169,11 @@ class YoutubePlayerController implements YoutubePlayerIFrameAPI {
     double? startSeconds,
     double? endSeconds,
     bool credentialless = false,
+    YoutubeNavigationHandler? onNavigationRequest,
   }) {
     final controller = YoutubePlayerController(
       params: params,
+      onNavigationRequest: onNavigationRequest,
       key: videoId,
       credentialless: credentialless,
     );
@@ -115,6 +200,12 @@ class YoutubePlayerController implements YoutubePlayerIFrameAPI {
 
   /// Defines player parameters for the youtube player.
   final YoutubePlayerParams params;
+
+  /// Optional handler for user-facing links rendered by the embedded player.
+  ///
+  /// When absent, or when it returns `false`, the package retains its default
+  /// navigation behavior. Internal player requests are never sent here.
+  final YoutubeNavigationHandler? onNavigationRequest;
 
   /// Whether to use a credentialless iframe on web.
   ///
@@ -621,7 +712,7 @@ class YoutubePlayerController implements YoutubePlayerIFrameAPI {
     return videoStateStream.map((state) => state.position);
   }
 
-  NavigationDecision _decideNavigation(Uri? uri) {
+  FutureOr<NavigationDecision> _decideNavigation(Uri? uri) {
     if (uri == null) return NavigationDecision.prevent;
 
     final queryParams = uri.queryParameters;
@@ -642,6 +733,25 @@ class YoutubePlayerController implements YoutubePlayerIFrameAPI {
       return NavigationDecision.navigate;
     }
 
+    final request = YoutubeNavigationRequest.tryParse(uri);
+    final handler = onNavigationRequest;
+    if (request != null && handler != null) {
+      final handled = handler(request);
+      if (handled is Future<bool>) {
+        return handled.then(
+          (value) => value
+              ? NavigationDecision.prevent
+              : _performDefaultNavigation(uri, featureName),
+        );
+      }
+      if (handled) return NavigationDecision.prevent;
+    }
+
+    return _performDefaultNavigation(uri, featureName);
+  }
+
+  NavigationDecision _performDefaultNavigation(Uri uri, String? featureName) {
+    final queryParams = uri.queryParameters;
     switch (featureName) {
       case 'emb_rel_pause' || 'emb_rel_end' || 'emb_info':
         final videoId = queryParams['v'];
